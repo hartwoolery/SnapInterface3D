@@ -4,11 +4,18 @@
 #include <vector>
 #include <algorithm>
 
+// Some toolchains don't define M_PI unless special macros are enabled.
+// Define it here so the math below compiles consistently.
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 // Mesh data structure
 struct MeshData {
     float* vertices;
     float* normals;
     float* uvs;
+    float* barycentrics;
     uint32_t* indices;
     int vertexCount;
     int indexCount;
@@ -128,6 +135,66 @@ static std::vector<uint32_t> triangulateEarClipping(std::vector<Vec2> poly) {
     return indices;
 }
 
+static void expandMeshToBarycentric(MeshData* mesh) {
+    if (!mesh || !mesh->indices || mesh->indexCount <= 0) return;
+    if (!mesh->vertices || !mesh->normals || !mesh->uvs) return;
+
+    const int oldIndexCount = mesh->indexCount;
+    const uint32_t* oldIndices = mesh->indices;
+    const float* oldVerts = mesh->vertices;
+    const float* oldNorms = mesh->normals;
+    const float* oldUVs = mesh->uvs;
+
+    // Expanded triangle list:
+    // - vertexCount = indexCount (3 vertices per triangle)
+    // - indices become 0..vertexCount-1
+    const int newVertexCount = oldIndexCount;
+
+    float* newVerts = new float[newVertexCount * 3];
+    float* newNorms = new float[newVertexCount * 3];
+    float* newUVs = new float[newVertexCount * 2];
+    float* newBary = new float[newVertexCount * 3];
+    uint32_t* newIndices = new uint32_t[newVertexCount];
+
+    for (int i = 0; i < oldIndexCount; i++) {
+        const uint32_t src = oldIndices[i];
+        const int dst = i;
+
+        newVerts[dst * 3 + 0] = oldVerts[src * 3 + 0];
+        newVerts[dst * 3 + 1] = oldVerts[src * 3 + 1];
+        newVerts[dst * 3 + 2] = oldVerts[src * 3 + 2];
+
+        newNorms[dst * 3 + 0] = oldNorms[src * 3 + 0];
+        newNorms[dst * 3 + 1] = oldNorms[src * 3 + 1];
+        newNorms[dst * 3 + 2] = oldNorms[src * 3 + 2];
+
+        newUVs[dst * 2 + 0] = oldUVs[src * 2 + 0];
+        newUVs[dst * 2 + 1] = oldUVs[src * 2 + 1];
+
+        // Barycentric: per-triangle, repeating every 3 vertices
+        const int k = i % 3;
+        newBary[dst * 3 + 0] = (k == 0) ? 1.0f : 0.0f;
+        newBary[dst * 3 + 1] = (k == 1) ? 1.0f : 0.0f;
+        newBary[dst * 3 + 2] = (k == 2) ? 1.0f : 0.0f;
+
+        newIndices[dst] = (uint32_t)dst;
+    }
+
+    delete[] mesh->vertices;
+    delete[] mesh->normals;
+    if (mesh->uvs) delete[] mesh->uvs;
+    if (mesh->barycentrics) delete[] mesh->barycentrics;
+    delete[] mesh->indices;
+
+    mesh->vertices = newVerts;
+    mesh->normals = newNorms;
+    mesh->uvs = newUVs;
+    mesh->barycentrics = newBary;
+    mesh->indices = newIndices;
+    mesh->vertexCount = newVertexCount;
+    mesh->indexCount = newVertexCount;
+}
+
 // Generate a sphere mesh procedurally
 extern "C" {
     EMSCRIPTEN_KEEPALIVE
@@ -139,6 +206,7 @@ extern "C" {
         mesh->vertices = new float[vertexCount * 3];
         mesh->normals = new float[vertexCount * 3];
         mesh->uvs = new float[vertexCount * 2];
+        mesh->barycentrics = nullptr;
         mesh->indices = new uint32_t[indexCount];
         mesh->vertexCount = vertexCount;
         mesh->indexCount = indexCount;
@@ -193,6 +261,7 @@ extern "C" {
             }
         }
         
+        expandMeshToBarycentric(mesh);
         return mesh;
     }
     
@@ -208,6 +277,7 @@ extern "C" {
         mesh->vertices = new float[mesh->vertexCount * 3];
         mesh->normals = new float[mesh->vertexCount * 3];
         mesh->uvs = new float[mesh->vertexCount * 2];
+        mesh->barycentrics = nullptr;
         mesh->indices = new uint32_t[mesh->indexCount];
         
         // Cube map unwrap: Layout all 6 faces in a single 0-1 UV space
@@ -336,6 +406,7 @@ extern "C" {
         
         memcpy(mesh->indices, indices, sizeof(indices));
         
+        expandMeshToBarycentric(mesh);
         return mesh;
     }
     
@@ -345,6 +416,7 @@ extern "C" {
             delete[] mesh->vertices;
             delete[] mesh->normals;
             if (mesh->uvs) delete[] mesh->uvs;
+            if (mesh->barycentrics) delete[] mesh->barycentrics;
             delete[] mesh->indices;
             delete mesh;
         }
@@ -379,6 +451,11 @@ extern "C" {
     float* getMeshUVs(MeshData* mesh) {
         return mesh ? mesh->uvs : nullptr;
     }
+
+    EMSCRIPTEN_KEEPALIVE
+    float* getMeshBarycentrics(MeshData* mesh) {
+        return mesh ? mesh->barycentrics : nullptr;
+    }
     
     EMSCRIPTEN_KEEPALIVE
     MeshData* generateTorus(float majorRadius, float minorRadius, int majorSegments, int minorSegments) {
@@ -389,6 +466,7 @@ extern "C" {
         mesh->vertices = new float[vertexCount * 3];
         mesh->normals = new float[vertexCount * 3];
         mesh->uvs = new float[vertexCount * 2];
+        mesh->barycentrics = nullptr;
         mesh->indices = new uint32_t[indexCount];
         mesh->vertexCount = vertexCount;
         mesh->indexCount = indexCount;
@@ -448,6 +526,7 @@ extern "C" {
             }
         }
         
+        expandMeshToBarycentric(mesh);
         return mesh;
     }
     
@@ -463,6 +542,7 @@ extern "C" {
         mesh->vertices = new float[mesh->vertexCount * 3];
         mesh->normals = new float[mesh->vertexCount * 3];
         mesh->uvs = new float[mesh->vertexCount * 2];
+        mesh->barycentrics = nullptr;
         mesh->indices = new uint32_t[mesh->indexCount];
         
         // Pyramid unwrap: Base at bottom (0-1, 0-0.5), 4 sides around (0-1, 0.5-1), apex at top center
@@ -593,8 +673,8 @@ extern "C" {
         for (int i = 0; i < points; i++) {
             const float aOuter = start + (2.0f * M_PI * (float)i / (float)points);
             const float aInner = aOuter + (M_PI / (float)points);
-            poly.push_back({ outerRadius * cos(aOuter), outerRadius * sin(aOuter) });
-            poly.push_back({ innerRadius * cos(aInner), innerRadius * sin(aInner) });
+            poly.push_back(Vec2{ (float)(outerRadius * cos(aOuter)), (float)(outerRadius * sin(aOuter)) });
+            poly.push_back(Vec2{ (float)(innerRadius * cos(aInner)), (float)(innerRadius * sin(aInner)) });
         }
 
         // Ensure CCW for consistent normals/UVs
@@ -620,6 +700,7 @@ extern "C" {
         mesh->vertices = new float[vertexCount * 3];
         mesh->normals = new float[vertexCount * 3];
         mesh->uvs = new float[vertexCount * 2];
+        mesh->barycentrics = nullptr;
         mesh->indices = new uint32_t[indexCount];
 
         auto setV = [&](int vi, float x, float y, float z) {
@@ -730,6 +811,8 @@ extern "C" {
             mesh->indices[idx++] = v0;
         }
 
+        expandMeshToBarycentric(mesh);
+        expandMeshToBarycentric(mesh);
         return mesh;
     }
 }

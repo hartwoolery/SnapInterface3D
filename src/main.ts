@@ -33,13 +33,9 @@ class App {
   
   async initialize(): Promise<void> {
     try {
-      console.log('Initializing WebGPU renderer...');
       await this.renderer.initialize(this.canvas);
-      console.log('WebGPU renderer initialized');
       
-      console.log('Initializing WASM mesh generator...');
       await this.meshAPI.initialize();
-      console.log('WASM mesh generator initialized');
       
       // Generate initial mesh
       const initialParams = this.controls.getObjectParams();
@@ -75,8 +71,6 @@ class App {
       
       // Setup mouse drag for rotation
       this.setupMouseControls();
-      
-      console.log('Application initialized successfully');
     } catch (error) {
       console.error('Failed to initialize application:', error);
       this.showError(error instanceof Error ? error.message : 'Unknown error');
@@ -225,11 +219,6 @@ class App {
         scale: params.scale,
         rotationX: params.rotationX,
         rotationY: params.rotationY
-      });
-      
-      console.log(`Generated ${params.type} mesh:`, {
-        vertices: meshData.vertexCount,
-        indices: meshData.indexCount
       });
     } catch (error) {
       console.error('Failed to generate mesh:', error);

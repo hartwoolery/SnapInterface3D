@@ -158,6 +158,7 @@ export class MeshAPI {
     const getVertices = this.wasmModule.cwrap('getMeshVertices', 'number', ['number']);
     const getNormals = this.wasmModule.cwrap('getMeshNormals', 'number', ['number']);
     const getUVs = this.wasmModule.cwrap('getMeshUVs', 'number', ['number']);
+    const getBarycentrics = this.wasmModule.cwrap('getMeshBarycentrics', 'number', ['number']);
     const getIndices = this.wasmModule.cwrap('getMeshIndices', 'number', ['number']);
     const getVertexCount = this.wasmModule.cwrap('getMeshVertexCount', 'number', ['number']);
     const getIndexCount = this.wasmModule.cwrap('getMeshIndexCount', 'number', ['number']);
@@ -169,6 +170,7 @@ export class MeshAPI {
     const verticesPtr = getVertices(meshPtr);
     const normalsPtr = getNormals(meshPtr);
     const uvsPtr = getUVs(meshPtr);
+    const baryPtr = getBarycentrics(meshPtr);
     const indicesPtr = getIndices(meshPtr);
     
     // Copy data from WASM memory to JavaScript arrays
@@ -190,6 +192,11 @@ export class MeshAPI {
       uvsPtr,
       vertexCount * 2
     ).slice();
+
+    // Optional on older WASM builds; new builds provide it.
+    const barycentrics = baryPtr
+      ? new Float32Array(this.wasmModule.HEAPF32.buffer, baryPtr, vertexCount * 3).slice()
+      : new Float32Array(0);
     
     const indices = new Uint32Array(
       this.wasmModule.HEAPU32.buffer,
@@ -204,6 +211,7 @@ export class MeshAPI {
       vertices,
       normals,
       uvs,
+      barycentrics,
       indices,
       vertexCount,
       indexCount

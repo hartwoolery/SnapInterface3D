@@ -445,7 +445,7 @@ return vec4<f32>(col, 1.0);`
 
     // Shader preset dropdown (moved here under Object Type)
     objectFolder.addBinding(this.shaderParams, 'shader', {
-      label: 'shader',
+      label: 'Shader',
       options: Object.keys(this.shaderPresets).reduce((acc, key) => {
         acc[key] = key;
         return acc;

@@ -208,11 +208,7 @@ export class WebGPURenderer {
           let worldPos = modelUniforms.modelMatrix * localPos;
           let viewPos = uniforms.viewMatrix * worldPos;
           let clipPos = uniforms.projMatrix * viewPos;
-          
-          // Debug: Check if position is in valid clip space range
-          // Clip space should be [-1, 1] for X and Y, [0, 1] for Z in WebGPU
-          // If all positions are outside this range, nothing will render
-          
+
           output.position = clipPos;
           let worldNormal = modelUniforms.modelMatrix * vec4<f32>(input.normal, 0.0);
           output.normal = normalize(worldNormal.xyz);
@@ -314,35 +310,25 @@ export class WebGPURenderer {
       });
       return;
     }
+
+    // This project expects meshes to be expanded to a triangle list (non-indexed-per-triangle)
+    // and provide barycentrics directly from WASM.
+    const hasBarycentrics =
+      meshData.barycentrics &&
+      meshData.barycentrics.length === meshData.vertexCount * 3;
+    if (!hasBarycentrics) {
+      console.warn('[WebGPURenderer] Mesh is missing barycentrics; rebuild WASM and reload.', {
+        id,
+        vertexCount: meshData.vertexCount,
+        barycentricsLength: meshData.barycentrics?.length ?? 0,
+      });
+      return;
+    }
     
     // Remove existing mesh if present
     if (this.meshes.has(id)) {
       this.removeMesh(id);
     }
-    
-    const vertexBuffer = this.device.createBuffer({
-      size: meshData.vertices.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true
-    });
-    new Float32Array(vertexBuffer.getMappedRange()).set(meshData.vertices);
-    vertexBuffer.unmap();
-    
-    const normalBuffer = this.device.createBuffer({
-      size: meshData.normals.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true
-    });
-    new Float32Array(normalBuffer.getMappedRange()).set(meshData.normals);
-    normalBuffer.unmap();
-    
-    const indexBuffer = this.device.createBuffer({
-      size: meshData.indices.byteLength,
-      usage: GPUBufferUsage.INDEX,
-      mappedAtCreation: true
-    });
-    new Uint32Array(indexBuffer.getMappedRange()).set(meshData.indices);
-    indexBuffer.unmap();
     
     // Create model matrix uniform buffer for this mesh
     const modelBuffer = this.device.createBuffer({
@@ -351,139 +337,55 @@ export class WebGPURenderer {
     });
     
     this.modelUniformBuffers.set(id, modelBuffer);
-    
-    // Generate barycentric coordinates from index buffer
-    // For indexed meshes with shared vertices, we need to duplicate vertices
-    // to get proper barycentrics. We'll expand the mesh to have unique vertices per triangle.
-    const expandedVertices: number[] = [];
-    const expandedNormals: number[] = [];
-    const expandedUVs: number[] = [];
-    const expandedBarycentrics: number[] = [];
-    const newIndices: number[] = [];
-    
-    // For each triangle, duplicate its vertices with proper barycentrics
-    for (let i = 0; i < meshData.indexCount; i += 3) {
-      const idx0 = meshData.indices[i];
-      const idx1 = meshData.indices[i + 1];
-      const idx2 = meshData.indices[i + 2];
-      
-      const baseIndex = expandedVertices.length / 3;
-      
-      // Vertex 0: (1, 0, 0)
-      expandedVertices.push(
-        meshData.vertices[idx0 * 3 + 0],
-        meshData.vertices[idx0 * 3 + 1],
-        meshData.vertices[idx0 * 3 + 2]
-      );
-      expandedNormals.push(
-        meshData.normals[idx0 * 3 + 0],
-        meshData.normals[idx0 * 3 + 1],
-        meshData.normals[idx0 * 3 + 2]
-      );
-      expandedUVs.push(
-        meshData.uvs[idx0 * 2 + 0],
-        meshData.uvs[idx0 * 2 + 1]
-      );
-      expandedBarycentrics.push(1.0, 0.0, 0.0);
-      
-      // Vertex 1: (0, 1, 0)
-      expandedVertices.push(
-        meshData.vertices[idx1 * 3 + 0],
-        meshData.vertices[idx1 * 3 + 1],
-        meshData.vertices[idx1 * 3 + 2]
-      );
-      expandedNormals.push(
-        meshData.normals[idx1 * 3 + 0],
-        meshData.normals[idx1 * 3 + 1],
-        meshData.normals[idx1 * 3 + 2]
-      );
-      expandedUVs.push(
-        meshData.uvs[idx1 * 2 + 0],
-        meshData.uvs[idx1 * 2 + 1]
-      );
-      expandedBarycentrics.push(0.0, 1.0, 0.0);
-      
-      // Vertex 2: (0, 0, 1)
-      expandedVertices.push(
-        meshData.vertices[idx2 * 3 + 0],
-        meshData.vertices[idx2 * 3 + 1],
-        meshData.vertices[idx2 * 3 + 2]
-      );
-      expandedNormals.push(
-        meshData.normals[idx2 * 3 + 0],
-        meshData.normals[idx2 * 3 + 1],
-        meshData.normals[idx2 * 3 + 2]
-      );
-      expandedUVs.push(
-        meshData.uvs[idx2 * 2 + 0],
-        meshData.uvs[idx2 * 2 + 1]
-      );
-      expandedBarycentrics.push(0.0, 0.0, 1.0);
-      
-      // Add indices for this triangle
-      newIndices.push(baseIndex, baseIndex + 1, baseIndex + 2);
-    }
-    
-    // Update buffers with expanded data
-    const expandedVerticesArray = new Float32Array(expandedVertices);
-    const expandedNormalsArray = new Float32Array(expandedNormals);
-    const expandedBarycentricsArray = new Float32Array(expandedBarycentrics);
-    const newIndicesArray = new Uint32Array(newIndices);
-    
-    // Update vertex and normal buffers
-    vertexBuffer.destroy();
-    normalBuffer.destroy();
-    indexBuffer.destroy();
-    
-    const newVertexBuffer = this.device.createBuffer({
-      size: expandedVerticesArray.byteLength,
+
+    // Fast path only: mesh is already expanded (WASM provides triangle list + barycentrics).
+    const vertexBuffer = this.device.createBuffer({
+      size: meshData.vertices.byteLength,
       usage: GPUBufferUsage.VERTEX,
       mappedAtCreation: true
     });
-    new Float32Array(newVertexBuffer.getMappedRange()).set(expandedVerticesArray);
-    newVertexBuffer.unmap();
-    
-    const newNormalBuffer = this.device.createBuffer({
-      size: expandedNormalsArray.byteLength,
+    new Float32Array(vertexBuffer.getMappedRange()).set(meshData.vertices);
+    vertexBuffer.unmap();
+
+    const normalBuffer = this.device.createBuffer({
+      size: meshData.normals.byteLength,
       usage: GPUBufferUsage.VERTEX,
       mappedAtCreation: true
     });
-    new Float32Array(newNormalBuffer.getMappedRange()).set(expandedNormalsArray);
-    newNormalBuffer.unmap();
-    
-    const newIndexBuffer = this.device.createBuffer({
-      size: newIndicesArray.byteLength,
+    new Float32Array(normalBuffer.getMappedRange()).set(meshData.normals);
+    normalBuffer.unmap();
+
+    const uvBuffer = this.device.createBuffer({
+      size: meshData.uvs.byteLength,
+      usage: GPUBufferUsage.VERTEX,
+      mappedAtCreation: true
+    });
+    new Float32Array(uvBuffer.getMappedRange()).set(meshData.uvs);
+    uvBuffer.unmap();
+
+    const barycentricBuffer = this.device.createBuffer({
+      size: meshData.barycentrics.byteLength,
+      usage: GPUBufferUsage.VERTEX,
+      mappedAtCreation: true
+    });
+    new Float32Array(barycentricBuffer.getMappedRange()).set(meshData.barycentrics);
+    barycentricBuffer.unmap();
+
+    const indexBuffer = this.device.createBuffer({
+      size: meshData.indices.byteLength,
       usage: GPUBufferUsage.INDEX,
       mappedAtCreation: true
     });
-    new Uint32Array(newIndexBuffer.getMappedRange()).set(newIndicesArray);
-    newIndexBuffer.unmap();
-    
-    const expandedUVsArray = new Float32Array(expandedUVs);
-    const uvBuffer = this.device.createBuffer({
-      size: expandedUVsArray.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true
-    });
-    new Float32Array(uvBuffer.getMappedRange()).set(expandedUVsArray);
-    uvBuffer.unmap();
-    
-    const barycentricBuffer = this.device.createBuffer({
-      size: expandedBarycentricsArray.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true
-    });
-    new Float32Array(barycentricBuffer.getMappedRange()).set(expandedBarycentricsArray);
-    barycentricBuffer.unmap();
-    
-    // Update mesh resources
+    new Uint32Array(indexBuffer.getMappedRange()).set(meshData.indices);
+    indexBuffer.unmap();
+
     this.meshes.set(id, {
-      vertexBuffer: newVertexBuffer,
-      normalBuffer: newNormalBuffer,
+      vertexBuffer,
+      normalBuffer,
       uvBuffer,
       barycentricBuffer,
-      indexBuffer: newIndexBuffer,
-      indexCount: newIndicesArray.length,
+      indexBuffer,
+      indexCount: meshData.indexCount,
       transform
     });
     
