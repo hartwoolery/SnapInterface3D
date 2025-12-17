@@ -1,6 +1,7 @@
 node_modules
 dist
 *.wasm
+!public/mesh_generator.wasm
 *.js.map
 .DS_Store
 *.log
