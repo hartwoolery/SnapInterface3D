@@ -1,0 +1,22 @@
+{
+  "name": "snapinterface3d",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "build:wasm": "emcc src/cpp/mesh_generator.cpp -o public/mesh_generator.js -s EXPORTED_RUNTIME_METHODS='[\"ccall\",\"cwrap\",\"HEAP8\",\"HEAP16\",\"HEAP32\",\"HEAPU8\",\"HEAPU16\",\"HEAPU32\",\"HEAPF32\",\"HEAPF64\"]' -s ALLOW_MEMORY_GROWTH=1 -s MODULARIZE=1 -s EXPORT_NAME='createModule' -s EXPORT_ES6=0 -O3 --no-entry",
+    "build:wasm:auto": "./build-wasm.sh"
+  },
+  "dependencies": {
+    "@pangenerator/tweakpane-textarea-plugin": "^2.0.0",
+    "@tweakpane/plugin-essentials": "^0.2.1",
+    "tweakpane": "^4.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "typescript": "^5.3.3",
+    "vite": "^5.0.8"
+  }
+}
