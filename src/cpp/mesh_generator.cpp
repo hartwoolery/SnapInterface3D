@@ -648,6 +648,7 @@ extern "C" {
             mesh->normals[baseV0 * 3 + 2] = nz;
         }
         
+        expandMeshToBarycentric(mesh);
         return mesh;
     }
 
@@ -811,7 +812,6 @@ extern "C" {
             mesh->indices[idx++] = v0;
         }
 
-        expandMeshToBarycentric(mesh);
         expandMeshToBarycentric(mesh);
         return mesh;
     }

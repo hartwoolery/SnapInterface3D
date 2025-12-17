@@ -11,8 +11,13 @@ export class MeshAPI {
     if (this.wasmModule) return;
     
     try {
+      const baseUrl = (import.meta as any).env?.BASE_URL || '/';
+      const joinBase = (p: string) => (baseUrl.endsWith('/') ? `${baseUrl}${p}` : `${baseUrl}/${p}`);
+      const jsUrl = joinBase('mesh_generator.js');
+      const wasmUrl = joinBase('mesh_generator.wasm');
+
       // Load Emscripten module as a script (files in /public can't be imported as ES modules)
-      await this.loadScript('/mesh_generator.js');
+      await this.loadScript(jsUrl);
       
       // Wait for the module factory to be available
       let createModule = (window as any).createModule;
@@ -31,7 +36,7 @@ export class MeshAPI {
       const moduleResult = await createModule({
         locateFile: (path: string) => {
           if (path.endsWith('.wasm')) {
-            return `/mesh_generator.wasm`;
+            return wasmUrl;
           }
           return path;
         }
