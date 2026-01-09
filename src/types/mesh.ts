@@ -8,9 +8,3 @@ export interface MeshData {
   indexCount: number;
 }
 
-export interface MeshGenerator {
-  generateSphere(radius: number, segments: number, rings: number): MeshData;
-  generateBox(width: number, height: number, depth: number): MeshData;
-  freeMesh(ptr: number): void;
-}
-

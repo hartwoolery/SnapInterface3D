@@ -2,6 +2,8 @@ import { Pane } from 'tweakpane';
 import * as EssentialsPlugin from '@tweakpane/plugin-essentials';
 import * as TextareaPlugin from '@pangenerator/tweakpane-textarea-plugin';
 
+const maxSubdivisions = 128;
+
 export interface ObjectParams {
   type: 'sphere' | 'box' | 'torus' | 'pyramid' | 'starPrism';
   radius?: number;
@@ -482,7 +484,7 @@ return vec4<f32>(col, 1.0);`
       }),
       segments: objectFolder.addBinding(sphereParams, 'segments', {
         min: 8,
-        max: 64,
+        max: maxSubdivisions,
         step: 1
       }).on('change', () => {
         this.objectParams.segments = sphereParams.segments;
@@ -490,7 +492,7 @@ return vec4<f32>(col, 1.0);`
       }),
       rings: objectFolder.addBinding(sphereParams, 'rings', {
         min: 8,
-        max: 64,
+        max: maxSubdivisions,
         step: 1
       }).on('change', () => {
         this.objectParams.rings = sphereParams.rings;
@@ -559,7 +561,7 @@ return vec4<f32>(col, 1.0);`
       }),
       majorSegments: objectFolder.addBinding(torusParams, 'majorSegments', {
         min: 8,
-        max: 64,
+        max: maxSubdivisions,
         step: 1
       }).on('change', () => {
         this.objectParams.majorSegments = torusParams.majorSegments;
@@ -567,7 +569,7 @@ return vec4<f32>(col, 1.0);`
       }),
       minorSegments: objectFolder.addBinding(torusParams, 'minorSegments', {
         min: 8,
-        max: 64,
+        max: maxSubdivisions,
         step: 1
       }).on('change', () => {
         this.objectParams.minorSegments = torusParams.minorSegments;

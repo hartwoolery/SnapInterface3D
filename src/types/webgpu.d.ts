@@ -55,6 +55,7 @@ interface GPUTextureView {}
 
 interface GPUCommandEncoder {
   beginRenderPass(descriptor: GPURenderPassDescriptor): GPURenderPassEncoder;
+  copyBufferToBuffer(source: GPUBuffer, sourceOffset: number, destination: GPUBuffer, destinationOffset: number, size: number): void;
   finish(descriptor?: GPUCommandBufferDescriptor): GPUCommandBuffer;
 }
 

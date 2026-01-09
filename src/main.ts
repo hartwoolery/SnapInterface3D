@@ -13,7 +13,7 @@ class App {
   private canvas: HTMLCanvasElement;
   private animationFrameId: number = 0;
   private currentMeshId: string = 'main-object';
-  private lastGeometryParams: { type: string; radius?: number; segments?: number; rings?: number; width?: number; height?: number; depth?: number; majorRadius?: number; minorRadius?: number; majorSegments?: number; minorSegments?: number; outerRadius?: number; innerRadius?: number } | null = null;
+  private lastGeometrySignature: string | null = null;
   private isDragging: boolean = false;
   private lastMouseX: number = 0;
   private lastMouseY: number = 0;
@@ -78,56 +78,13 @@ class App {
   }
   
   private onObjectParamsChange(params: ObjectParams): void {
-    // Check if geometry parameters changed
-    const currentGeometry = {
-      type: params.type,
-      radius: params.radius,
-      segments: params.segments,
-      rings: params.rings,
-      width: params.width,
-      height: params.height,
-      depth: params.depth,
-      majorRadius: params.majorRadius,
-      minorRadius: params.minorRadius,
-      majorSegments: params.majorSegments,
-      minorSegments: params.minorSegments,
-      outerRadius: params.outerRadius,
-      innerRadius: params.innerRadius,
-    };
-    
-    const geometryChanged = !this.lastGeometryParams ||
-      this.lastGeometryParams.type !== currentGeometry.type ||
-      (currentGeometry.type === 'sphere' && (
-        this.lastGeometryParams.radius !== currentGeometry.radius ||
-        this.lastGeometryParams.segments !== currentGeometry.segments ||
-        this.lastGeometryParams.rings !== currentGeometry.rings
-      )) ||
-      (currentGeometry.type === 'box' && (
-        this.lastGeometryParams.width !== currentGeometry.width ||
-        this.lastGeometryParams.height !== currentGeometry.height ||
-        this.lastGeometryParams.depth !== currentGeometry.depth
-      )) ||
-      (currentGeometry.type === 'torus' && (
-        this.lastGeometryParams.majorRadius !== currentGeometry.majorRadius ||
-        this.lastGeometryParams.minorRadius !== currentGeometry.minorRadius ||
-        this.lastGeometryParams.majorSegments !== currentGeometry.majorSegments ||
-        this.lastGeometryParams.minorSegments !== currentGeometry.minorSegments
-      )) ||
-      (currentGeometry.type === 'pyramid' && (
-        this.lastGeometryParams.width !== currentGeometry.width ||
-        this.lastGeometryParams.height !== currentGeometry.height ||
-        this.lastGeometryParams.depth !== currentGeometry.depth
-      )) ||
-      (currentGeometry.type === 'starPrism' && (
-        this.lastGeometryParams.outerRadius !== currentGeometry.outerRadius ||
-        this.lastGeometryParams.innerRadius !== currentGeometry.innerRadius ||
-        this.lastGeometryParams.depth !== currentGeometry.depth
-      ));
+    const geometrySignature = this.getGeometrySignature(params);
+    const geometryChanged = this.lastGeometrySignature !== geometrySignature;
     
     if (geometryChanged) {
       // Regenerate mesh when geometry changes
       this.generateMesh(params);
-      this.lastGeometryParams = currentGeometry;
+      this.lastGeometrySignature = geometrySignature;
     } else if (this.renderer.hasMesh(this.currentMeshId)) {
       // Only update transform if geometry hasn't changed
       this.renderer.updateMeshTransform(this.currentMeshId, {
@@ -138,6 +95,26 @@ class App {
         rotationX: params.rotationX,
         rotationY: params.rotationY
       });
+    }
+  }
+
+  private getGeometrySignature(params: ObjectParams): string {
+    // Stable string signature used to decide whether geometry regeneration is required.
+    // Keep this small + explicit so adding shapes is trivial and we don't accidentally
+    // regenerate due to unrelated UI params.
+    switch (params.type) {
+      case 'sphere':
+        return `sphere:${params.radius ?? ''}:${params.segments ?? ''}:${params.rings ?? ''}`;
+      case 'box':
+        return `box:${params.width ?? ''}:${params.height ?? ''}:${params.depth ?? ''}`;
+      case 'torus':
+        return `torus:${params.majorRadius ?? ''}:${params.minorRadius ?? ''}:${params.majorSegments ?? ''}:${params.minorSegments ?? ''}`;
+      case 'pyramid':
+        return `pyramid:${params.width ?? ''}:${params.height ?? ''}:${params.depth ?? ''}`;
+      case 'starPrism':
+        return `starPrism:${params.outerRadius ?? ''}:${params.innerRadius ?? ''}:${params.depth ?? ''}`;
+      default:
+        return `unknown:${String((params as any).type)}`;
     }
   }
   
@@ -168,58 +145,55 @@ class App {
   
   private generateMesh(params: ObjectParams): void {
     try {
-      let meshData;
-      
-      if (params.type === 'sphere') {
-        meshData = this.meshAPI.generateSphere(
-          params.radius || 1.0,
-          params.segments || 32,
-          params.rings || 32
-        );
-      } else if (params.type === 'box') {
-        meshData = this.meshAPI.generateBox(
-          params.width || 1.0,
-          params.height || 1.0,
-          params.depth || 1.0
-        );
-      } else if (params.type === 'torus') {
-        meshData = this.meshAPI.generateTorus(
-          params.majorRadius || 0.7,
-          params.minorRadius || 0.3,
-          params.majorSegments || 32,
-          params.minorSegments || 16
-        );
-      } else if (params.type === 'pyramid') {
-        meshData = this.meshAPI.generatePyramid(
-          params.width || 1.0,
-          params.height || 1.0,
-          params.depth || 1.0
-        );
-      } else if (params.type === 'starPrism') {
-        meshData = this.meshAPI.generateStarPrism(
-          params.outerRadius || 1.0,
-          params.innerRadius || 0.45,
-          params.depth || 0.4
-        );
-      } else {
-        throw new Error(`Unknown shape type: ${params.type}`);
-      }
-      
-      // Apply scale to vertices
-      if (params.scale !== 1.0) {
-        for (let i = 0; i < meshData.vertices.length; i++) {
-          meshData.vertices[i] *= params.scale;
-        }
-      }
-      
-      this.renderer.addMesh(this.currentMeshId, meshData, {
+      const transform = {
         x: params.positionX,
         y: params.positionY,
         z: params.positionZ,
         scale: params.scale,
         rotationX: params.rotationX,
         rotationY: params.rotationY
-      });
+      };
+
+      // No JS-owned mesh arrays: upload directly from WASM heap views, then free WASM memory.
+      if (params.type === 'sphere') {
+        this.meshAPI.withSphereMeshViews(
+          params.radius || 1.0,
+          params.segments || 32,
+          params.rings || 32,
+          (meshViews) => this.renderer.addMeshFromWasmViews(this.currentMeshId, meshViews, transform),
+        );
+      } else if (params.type === 'box') {
+        this.meshAPI.withBoxMeshViews(
+          params.width || 1.0,
+          params.height || 1.0,
+          params.depth || 1.0,
+          (meshViews) => this.renderer.addMeshFromWasmViews(this.currentMeshId, meshViews, transform),
+        );
+      } else if (params.type === 'torus') {
+        this.meshAPI.withTorusMeshViews(
+          params.majorRadius || 0.7,
+          params.minorRadius || 0.3,
+          params.majorSegments || 32,
+          params.minorSegments || 16,
+          (meshViews) => this.renderer.addMeshFromWasmViews(this.currentMeshId, meshViews, transform),
+        );
+      } else if (params.type === 'pyramid') {
+        this.meshAPI.withPyramidMeshViews(
+          params.width || 1.0,
+          params.height || 1.0,
+          params.depth || 1.0,
+          (meshViews) => this.renderer.addMeshFromWasmViews(this.currentMeshId, meshViews, transform),
+        );
+      } else if (params.type === 'starPrism') {
+        this.meshAPI.withStarPrismMeshViews(
+          params.outerRadius || 1.0,
+          params.innerRadius || 0.45,
+          params.depth || 0.4,
+          (meshViews) => this.renderer.addMeshFromWasmViews(this.currentMeshId, meshViews, transform),
+        );
+      } else {
+        throw new Error(`Unknown shape type: ${params.type}`);
+      }
     } catch (error) {
       console.error('Failed to generate mesh:', error);
     }

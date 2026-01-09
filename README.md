@@ -87,17 +87,25 @@ Example (from `src/main.ts`):
 ```ts
 await meshAPI.initialize();
 
-const meshData = meshAPI.generateBox(1.0, 1.0, 1.0);
-// meshData: { vertices, normals, uvs, indices, vertexCount, indexCount }
+// The current API avoids JS-owned mesh copies:
+// it exposes *views* into WASM memory, uploads them immediately, then frees WASM memory.
+meshAPI.withBoxMeshViews(1.0, 1.0, 1.0, (meshViews) => {
+  renderer.addMeshFromWasmViews('main-object', meshViews, {
+    x: 0, y: 0, z: 0,
+    scale: 1,
+    rotationX: 0,
+    rotationY: 0,
+  });
+});
 ```
 
 Available generators (see `src/api/mesh-api.ts`):
 
-- `generateSphere(radius, segments, rings)`
-- `generateBox(width, height, depth)`
-- `generateTorus(majorRadius, minorRadius, majorSegments, minorSegments)`
-- `generatePyramid(width, height, depth)`
-- `generateStarPrism(outerRadius, innerRadius, depth)` *(requires a rebuilt WASM bundle; see notes below)*
+- `withSphereMeshViews(radius, segments, rings, fn)`
+- `withBoxMeshViews(width, height, depth, fn)`
+- `withTorusMeshViews(majorRadius, minorRadius, majorSegments, minorSegments, fn)`
+- `withPyramidMeshViews(width, height, depth, fn)`
+- `withStarPrismMeshViews(outerRadius, innerRadius, depth, fn)` *(requires a rebuilt WASM bundle; see notes below)*
 
 ### WebGPURenderer (rendering)
 
@@ -116,11 +124,13 @@ await renderer.initialize(canvas);
 renderer.setCamera(0, 0, 5, /*pitch*/ 0, /*yaw*/ 0);
 renderer.setLight(/*yaw*/ 0.8, /*pitch*/ 0.6, /*ambient*/ 0.3, /*r*/ 1, /*g*/ 1, /*b*/ 1);
 
-renderer.addMesh('main-object', meshData, {
-  x: 0, y: 0, z: 0,
-  scale: 1,
-  rotationX: -0.8,
-  rotationY: 1.15,
+meshAPI.withSphereMeshViews(1.0, 32, 32, (meshViews) => {
+  renderer.addMeshFromWasmViews('main-object', meshViews, {
+    x: 0, y: 0, z: 0,
+    scale: 1,
+    rotationX: -0.8,
+    rotationY: 1.15,
+  });
 });
 
 await renderer.updateFragmentShader(fragmentShaderBody);
@@ -182,7 +192,7 @@ Adding procedural geometry touches all layers:
 
 1. **C++**: implement `EMSCRIPTEN_KEEPALIVE MeshData* generateYourShape(...)` in `src/cpp/mesh_generator.cpp`
 2. **Rebuild WASM**: run `npm run build:wasm` (this updates `public/mesh_generator.js/.wasm`)
-3. **TS bridge**: add a `MeshAPI.generateYourShape(...)` wrapper in `src/api/mesh-api.ts`
+3. **TS bridge**: add a `MeshAPI.withYourShapeMeshViews(..., fn)` wrapper in `src/api/mesh-api.ts`
 4. **App**: add the shape to `generateMesh()` in `src/main.ts`
 5. **UI**: add it to the Object Type dropdown in `src/ui/controls.ts` + any parameter controls
 

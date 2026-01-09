@@ -6,6 +6,21 @@ import type { MeshData } from '../types/mesh';
  */
 export class MeshAPI {
   private wasmModule: any = null;
+  private exports: {
+    generateSphere: (radius: number, segments: number, rings: number) => number;
+    generateBox: (width: number, height: number, depth: number) => number;
+    generateTorus: (majorRadius: number, minorRadius: number, majorSegments: number, minorSegments: number) => number;
+    generatePyramid: (width: number, height: number, depth: number) => number;
+    generateStarPrism: (outerRadius: number, innerRadius: number, depth: number) => number;
+    getMeshVertices: (meshPtr: number) => number;
+    getMeshNormals: (meshPtr: number) => number;
+    getMeshUVs: (meshPtr: number) => number;
+    getMeshBarycentrics: (meshPtr: number) => number;
+    getMeshIndices: (meshPtr: number) => number;
+    getMeshVertexCount: (meshPtr: number) => number;
+    getMeshIndexCount: (meshPtr: number) => number;
+    freeMesh: (meshPtr: number) => void;
+  } | null = null;
   
   async initialize(): Promise<void> {
     if (this.wasmModule) return;
@@ -48,6 +63,8 @@ export class MeshAPI {
       if (!this.wasmModule || !this.wasmModule.HEAPF32) {
         throw new Error('WASM module initialization failed. HEAPF32 not available.');
       }
+
+      this.bindExports();
     } catch (error) {
       console.error('Failed to load WASM module:', error);
       if (error instanceof Error && (error.message.includes('Emscripten') || error.message.includes('WASM'))) {
@@ -55,6 +72,29 @@ export class MeshAPI {
       }
       throw new Error('WASM module not found. Please build it first with: npm run build:wasm');
     }
+  }
+
+  private bindExports(): void {
+    if (!this.wasmModule) {
+      throw new Error('WASM module not initialized. Call initialize() first.');
+    }
+    if (this.exports) return;
+
+    this.exports = {
+      generateSphere: this.wasmModule.cwrap('generateSphere', 'number', ['number', 'number', 'number']),
+      generateBox: this.wasmModule.cwrap('generateBox', 'number', ['number', 'number', 'number']),
+      generateTorus: this.wasmModule.cwrap('generateTorus', 'number', ['number', 'number', 'number', 'number']),
+      generatePyramid: this.wasmModule.cwrap('generatePyramid', 'number', ['number', 'number', 'number']),
+      generateStarPrism: this.wasmModule.cwrap('generateStarPrism', 'number', ['number', 'number', 'number']),
+      getMeshVertices: this.wasmModule.cwrap('getMeshVertices', 'number', ['number']),
+      getMeshNormals: this.wasmModule.cwrap('getMeshNormals', 'number', ['number']),
+      getMeshUVs: this.wasmModule.cwrap('getMeshUVs', 'number', ['number']),
+      getMeshBarycentrics: this.wasmModule.cwrap('getMeshBarycentrics', 'number', ['number']),
+      getMeshIndices: this.wasmModule.cwrap('getMeshIndices', 'number', ['number']),
+      getMeshVertexCount: this.wasmModule.cwrap('getMeshVertexCount', 'number', ['number']),
+      getMeshIndexCount: this.wasmModule.cwrap('getMeshIndexCount', 'number', ['number']),
+      freeMesh: this.wasmModule.cwrap('freeMesh', null, ['number']),
+    };
   }
   
   /**
@@ -87,140 +127,82 @@ export class MeshAPI {
   }
   
   /**
-   * Generate a sphere mesh procedurally
+   * Generate a mesh, expose it as *views into the WASM heap* (no JS-owned copies),
+   * upload it immediately, then free WASM memory deterministically.
+   *
+   * IMPORTANT: The views passed to `fn` are only valid during the callback.
    */
-  generateSphere(radius: number, segments: number, rings: number): MeshData {
+  withGeneratedMeshViews<T>(meshPtr: number, fn: (mesh: MeshData) => T): T {
     if (!this.wasmModule) {
       throw new Error('WASM module not initialized. Call initialize() first.');
     }
-    
-    const generateSpherePtr = this.wasmModule.cwrap('generateSphere', 'number', ['number', 'number', 'number']);
-    const meshPtr = generateSpherePtr(radius, segments, rings);
-    
-    return this.extractMeshData(meshPtr);
-  }
-  
-  /**
-   * Generate a box mesh procedurally
-   */
-  generateBox(width: number, height: number, depth: number): MeshData {
-    if (!this.wasmModule) {
-      throw new Error('WASM module not initialized. Call initialize() first.');
+    this.bindExports();
+
+    try {
+      const meshViews = this.extractMeshViews(meshPtr);
+      return fn(meshViews);
+    } finally {
+      this.exports!.freeMesh(meshPtr);
     }
-    
-    const generateBoxPtr = this.wasmModule.cwrap('generateBox', 'number', ['number', 'number', 'number']);
-    const meshPtr = generateBoxPtr(width, height, depth);
-    
-    return this.extractMeshData(meshPtr);
-  }
-  
-  /**
-   * Generate a torus mesh procedurally
-   */
-  generateTorus(majorRadius: number, minorRadius: number, majorSegments: number, minorSegments: number): MeshData {
-    if (!this.wasmModule) {
-      throw new Error('WASM module not initialized. Call initialize() first.');
-    }
-    
-    const generateTorusPtr = this.wasmModule.cwrap('generateTorus', 'number', ['number', 'number', 'number', 'number']);
-    const meshPtr = generateTorusPtr(majorRadius, minorRadius, majorSegments, minorSegments);
-    
-    return this.extractMeshData(meshPtr);
-  }
-  
-  /**
-   * Generate a pyramid mesh procedurally
-   */
-  generatePyramid(width: number, height: number, depth: number): MeshData {
-    if (!this.wasmModule) {
-      throw new Error('WASM module not initialized. Call initialize() first.');
-    }
-    
-    const generatePyramidPtr = this.wasmModule.cwrap('generatePyramid', 'number', ['number', 'number', 'number']);
-    const meshPtr = generatePyramidPtr(width, height, depth);
-    
-    return this.extractMeshData(meshPtr);
   }
 
-  /**
-   * Generate a star prism mesh procedurally
-   */
-  generateStarPrism(outerRadius: number, innerRadius: number, depth: number): MeshData {
-    if (!this.wasmModule) {
-      throw new Error('WASM module not initialized. Call initialize() first.');
-    }
-
-    const generatePtr = this.wasmModule.cwrap('generateStarPrism', 'number', ['number', 'number', 'number']);
-    const meshPtr = generatePtr(outerRadius, innerRadius, depth);
-
-    return this.extractMeshData(meshPtr);
+  withSphereMeshViews<T>(radius: number, segments: number, rings: number, fn: (mesh: MeshData) => T): T {
+    if (!this.wasmModule) throw new Error('WASM module not initialized. Call initialize() first.');
+    this.bindExports();
+    const meshPtr = this.exports!.generateSphere(radius, segments, rings);
+    return this.withGeneratedMeshViews(meshPtr, fn);
   }
-  
-  /**
-   * Extract mesh data from WASM memory and convert to JavaScript arrays
-   */
-  private extractMeshData(meshPtr: number): MeshData {
-    const getVertices = this.wasmModule.cwrap('getMeshVertices', 'number', ['number']);
-    const getNormals = this.wasmModule.cwrap('getMeshNormals', 'number', ['number']);
-    const getUVs = this.wasmModule.cwrap('getMeshUVs', 'number', ['number']);
-    const getBarycentrics = this.wasmModule.cwrap('getMeshBarycentrics', 'number', ['number']);
-    const getIndices = this.wasmModule.cwrap('getMeshIndices', 'number', ['number']);
-    const getVertexCount = this.wasmModule.cwrap('getMeshVertexCount', 'number', ['number']);
-    const getIndexCount = this.wasmModule.cwrap('getMeshIndexCount', 'number', ['number']);
-    const freeMesh = this.wasmModule.cwrap('freeMesh', null, ['number']);
-    
-    const vertexCount = getVertexCount(meshPtr);
-    const indexCount = getIndexCount(meshPtr);
-    
-    const verticesPtr = getVertices(meshPtr);
-    const normalsPtr = getNormals(meshPtr);
-    const uvsPtr = getUVs(meshPtr);
-    const baryPtr = getBarycentrics(meshPtr);
-    const indicesPtr = getIndices(meshPtr);
-    
-    // Copy data from WASM memory to JavaScript arrays
-    // Emscripten pointers are byte offsets, so we use them directly
-    const vertices = new Float32Array(
-      this.wasmModule.HEAPF32.buffer,
-      verticesPtr,
-      vertexCount * 3
-    ).slice();
-    
-    const normals = new Float32Array(
-      this.wasmModule.HEAPF32.buffer,
-      normalsPtr,
-      vertexCount * 3
-    ).slice();
-    
-    const uvs = new Float32Array(
-      this.wasmModule.HEAPF32.buffer,
-      uvsPtr,
-      vertexCount * 2
-    ).slice();
 
-    // Optional on older WASM builds; new builds provide it.
+  withBoxMeshViews<T>(width: number, height: number, depth: number, fn: (mesh: MeshData) => T): T {
+    if (!this.wasmModule) throw new Error('WASM module not initialized. Call initialize() first.');
+    this.bindExports();
+    const meshPtr = this.exports!.generateBox(width, height, depth);
+    return this.withGeneratedMeshViews(meshPtr, fn);
+  }
+
+  withTorusMeshViews<T>(majorRadius: number, minorRadius: number, majorSegments: number, minorSegments: number, fn: (mesh: MeshData) => T): T {
+    if (!this.wasmModule) throw new Error('WASM module not initialized. Call initialize() first.');
+    this.bindExports();
+    const meshPtr = this.exports!.generateTorus(majorRadius, minorRadius, majorSegments, minorSegments);
+    return this.withGeneratedMeshViews(meshPtr, fn);
+  }
+
+  withPyramidMeshViews<T>(width: number, height: number, depth: number, fn: (mesh: MeshData) => T): T {
+    if (!this.wasmModule) throw new Error('WASM module not initialized. Call initialize() first.');
+    this.bindExports();
+    const meshPtr = this.exports!.generatePyramid(width, height, depth);
+    return this.withGeneratedMeshViews(meshPtr, fn);
+  }
+
+  withStarPrismMeshViews<T>(outerRadius: number, innerRadius: number, depth: number, fn: (mesh: MeshData) => T): T {
+    if (!this.wasmModule) throw new Error('WASM module not initialized. Call initialize() first.');
+    this.bindExports();
+    const meshPtr = this.exports!.generateStarPrism(outerRadius, innerRadius, depth);
+    return this.withGeneratedMeshViews(meshPtr, fn);
+  }
+
+  private extractMeshViews(meshPtr: number): MeshData {
+    const exp = this.exports!;
+
+    const vertexCount = exp.getMeshVertexCount(meshPtr);
+    const indexCount = exp.getMeshIndexCount(meshPtr);
+
+    const verticesPtr = exp.getMeshVertices(meshPtr);
+    const normalsPtr = exp.getMeshNormals(meshPtr);
+    const uvsPtr = exp.getMeshUVs(meshPtr);
+    const baryPtr = exp.getMeshBarycentrics(meshPtr);
+    const indicesPtr = exp.getMeshIndices(meshPtr);
+
+    // Views into WASM memory (NO .slice()).
+    const vertices = new Float32Array(this.wasmModule.HEAPF32.buffer, verticesPtr, vertexCount * 3);
+    const normals = new Float32Array(this.wasmModule.HEAPF32.buffer, normalsPtr, vertexCount * 3);
+    const uvs = new Float32Array(this.wasmModule.HEAPF32.buffer, uvsPtr, vertexCount * 2);
     const barycentrics = baryPtr
-      ? new Float32Array(this.wasmModule.HEAPF32.buffer, baryPtr, vertexCount * 3).slice()
+      ? new Float32Array(this.wasmModule.HEAPF32.buffer, baryPtr, vertexCount * 3)
       : new Float32Array(0);
-    
-    const indices = new Uint32Array(
-      this.wasmModule.HEAPU32.buffer,
-      indicesPtr,
-      indexCount
-    ).slice();
-    
-    // Free the mesh memory in WASM
-    freeMesh(meshPtr);
-    
-    return {
-      vertices,
-      normals,
-      uvs,
-      barycentrics,
-      indices,
-      vertexCount,
-      indexCount
-    };
+    const indices = new Uint32Array(this.wasmModule.HEAPU32.buffer, indicesPtr, indexCount);
+
+    return { vertices, normals, uvs, barycentrics, indices, vertexCount, indexCount };
   }
   
   /**

@@ -11,6 +11,10 @@ export class WebGPURenderer {
   private depthTexture: GPUTexture | null = null;
   private depthTextureView: GPUTextureView | null = null;
   private uniformBuffer: GPUBuffer | null = null;
+  // Reused scratch buffers to avoid per-frame allocations (GC churn).
+  private readonly uniformData: Float32Array = new Float32Array(48); // 2 mat4s + time + lightDir + lightColor + ambient
+  private readonly viewMatrixScratch: Float32Array = new Float32Array(16);
+  private readonly projMatrixScratch: Float32Array = new Float32Array(16);
   private readonly startTimeMs: number = performance.now();
   private light: { yaw: number; pitch: number; ambient: number; color: [number, number, number] } = {
     yaw: Math.PI * 0.25,
@@ -236,27 +240,14 @@ export class WebGPURenderer {
         entryPoint: 'vs',
         buffers: [
           {
-            arrayStride: 3 * 4, // 3 floats * 4 bytes
+            // Interleaved vertex layout (11 floats):
+            // position.xyz, normal.xyz, uv.xy, barycentric.xyz
+            arrayStride: 11 * 4,
             attributes: [
-              { shaderLocation: 0, offset: 0, format: 'float32x3' }, // position
-            ]
-          },
-          {
-            arrayStride: 3 * 4,
-            attributes: [
-              { shaderLocation: 1, offset: 0, format: 'float32x3' }, // normal
-            ]
-          },
-          {
-            arrayStride: 2 * 4,
-            attributes: [
-              { shaderLocation: 2, offset: 0, format: 'float32x2' }, // uv
-            ]
-          },
-          {
-            arrayStride: 3 * 4,
-            attributes: [
-              { shaderLocation: 3, offset: 0, format: 'float32x3' }, // barycentric
+              { shaderLocation: 0, offset: 0, format: 'float32x3' },       // position
+              { shaderLocation: 1, offset: 3 * 4, format: 'float32x3' },   // normal
+              { shaderLocation: 2, offset: 6 * 4, format: 'float32x2' },   // uv
+              { shaderLocation: 3, offset: 8 * 4, format: 'float32x3' },   // barycentric
             ]
           }
         ]
@@ -291,13 +282,16 @@ export class WebGPURenderer {
         format: 'depth24plus'
       }
     });
+
+    // Pipeline layout may have changed; bind groups must be recreated against the new layout.
+    this.rebuildMeshBindGroups();
   }
   
   /**
    * Add or update a mesh in the scene
    */
   addMesh(id: string, meshData: MeshData, transform: { x: number; y: number; z: number; scale: number; rotationX: number; rotationY: number } = { x: 0, y: 0, z: 0, scale: 1, rotationX: 0, rotationY: 0 }): void {
-    if (!this.device) return;
+    if (!this.device || !this.renderPipeline || !this.uniformBuffer) return;
 
     // Basic sanity checks to catch silent "nothing renders" cases.
     if (!meshData.vertices?.length || !meshData.indices?.length || meshData.indexCount <= 0) {
@@ -338,38 +332,61 @@ export class WebGPURenderer {
     
     this.modelUniformBuffers.set(id, modelBuffer);
 
-    // Fast path only: mesh is already expanded (WASM provides triangle list + barycentrics).
+    const bindGroup = this.device.createBindGroup({
+      layout: this.renderPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: { buffer: modelBuffer } },
+      ],
+    });
+
+    // Interleave vertex attributes into one buffer:
+    // [px,py,pz, nx,ny,nz, u,v, bx,by,bz]
+    const vertexCount = meshData.vertexCount;
+    const interleavedStrideF32 = 11;
+    const interleavedBytes = vertexCount * interleavedStrideF32 * 4;
+
+    // WebGPU disallows MAP_WRITE combined with VERTEX. Use a staging buffer then copy.
+    const staging = this.device.createBuffer({
+      size: interleavedBytes,
+      usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+      mappedAtCreation: true,
+    });
+    {
+      const dst = new Float32Array(staging.getMappedRange());
+      const pos = meshData.vertices;
+      const nrm = meshData.normals;
+      const uv = meshData.uvs;
+      const bary = meshData.barycentrics;
+      for (let i = 0; i < vertexCount; i++) {
+        const di = i * interleavedStrideF32;
+        const pi = i * 3;
+        const ui = i * 2;
+        dst[di + 0] = pos[pi + 0];
+        dst[di + 1] = pos[pi + 1];
+        dst[di + 2] = pos[pi + 2];
+        dst[di + 3] = nrm[pi + 0];
+        dst[di + 4] = nrm[pi + 1];
+        dst[di + 5] = nrm[pi + 2];
+        dst[di + 6] = uv[ui + 0];
+        dst[di + 7] = uv[ui + 1];
+        dst[di + 8] = bary[pi + 0];
+        dst[di + 9] = bary[pi + 1];
+        dst[di + 10] = bary[pi + 2];
+      }
+    }
+    staging.unmap();
+
     const vertexBuffer = this.device.createBuffer({
-      size: meshData.vertices.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true
+      size: interleavedBytes,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     });
-    new Float32Array(vertexBuffer.getMappedRange()).set(meshData.vertices);
-    vertexBuffer.unmap();
-
-    const normalBuffer = this.device.createBuffer({
-      size: meshData.normals.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true
-    });
-    new Float32Array(normalBuffer.getMappedRange()).set(meshData.normals);
-    normalBuffer.unmap();
-
-    const uvBuffer = this.device.createBuffer({
-      size: meshData.uvs.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true
-    });
-    new Float32Array(uvBuffer.getMappedRange()).set(meshData.uvs);
-    uvBuffer.unmap();
-
-    const barycentricBuffer = this.device.createBuffer({
-      size: meshData.barycentrics.byteLength,
-      usage: GPUBufferUsage.VERTEX,
-      mappedAtCreation: true
-    });
-    new Float32Array(barycentricBuffer.getMappedRange()).set(meshData.barycentrics);
-    barycentricBuffer.unmap();
+    {
+      const enc = this.device.createCommandEncoder();
+      enc.copyBufferToBuffer(staging, 0, vertexBuffer, 0, interleavedBytes);
+      this.device.queue.submit([enc.finish()]);
+    }
+    staging.destroy();
 
     const indexBuffer = this.device.createBuffer({
       size: meshData.indices.byteLength,
@@ -381,15 +398,130 @@ export class WebGPURenderer {
 
     this.meshes.set(id, {
       vertexBuffer,
-      normalBuffer,
-      uvBuffer,
-      barycentricBuffer,
       indexBuffer,
       indexCount: meshData.indexCount,
-      transform
+      transform,
+      bindGroup,
     });
     
     // Update model matrix
+    this.updateModelMatrix(id);
+  }
+
+  /**
+   * Add or update a mesh using *views into WASM memory* (no JS-owned copies).
+   * This path uploads data via `queue.writeBuffer()` and expects the caller to
+   * free the WASM allocations after this returns.
+   */
+  addMeshFromWasmViews(
+    id: string,
+    meshViews: MeshData,
+    transform: { x: number; y: number; z: number; scale: number; rotationX: number; rotationY: number } = { x: 0, y: 0, z: 0, scale: 1, rotationX: 0, rotationY: 0 },
+  ): void {
+    if (!this.device || !this.renderPipeline || !this.uniformBuffer) return;
+
+    if (!meshViews.vertices?.length || !meshViews.indices?.length || meshViews.indexCount <= 0) {
+      console.warn('[WebGPURenderer] Skipping mesh with no geometry', {
+        id,
+        vertexCount: meshViews.vertexCount,
+        indexCount: meshViews.indexCount,
+        verticesLength: meshViews.vertices?.length,
+        indicesLength: meshViews.indices?.length,
+      });
+      return;
+    }
+
+    const hasBarycentrics =
+      meshViews.barycentrics &&
+      meshViews.barycentrics.length === meshViews.vertexCount * 3;
+    if (!hasBarycentrics) {
+      console.warn('[WebGPURenderer] Mesh is missing barycentrics; rebuild WASM and reload.', {
+        id,
+        vertexCount: meshViews.vertexCount,
+        barycentricsLength: meshViews.barycentrics?.length ?? 0,
+      });
+      return;
+    }
+
+    if (this.meshes.has(id)) {
+      this.removeMesh(id);
+    }
+
+    const modelBuffer = this.device.createBuffer({
+      size: 16 * 4, // mat4
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.modelUniformBuffers.set(id, modelBuffer);
+
+    const bindGroup = this.device.createBindGroup({
+      layout: this.renderPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: { buffer: modelBuffer } },
+      ],
+    });
+
+    // Interleave vertex attributes into one buffer (no intermediate JS-owned copies).
+    const vertexCount = meshViews.vertexCount;
+    const interleavedStrideF32 = 11;
+    const interleavedBytes = vertexCount * interleavedStrideF32 * 4;
+
+    // WebGPU disallows MAP_WRITE combined with VERTEX. Use a staging buffer then copy.
+    const staging = this.device.createBuffer({
+      size: interleavedBytes,
+      usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
+      mappedAtCreation: true,
+    });
+    {
+      const dst = new Float32Array(staging.getMappedRange());
+      const pos = meshViews.vertices;
+      const nrm = meshViews.normals;
+      const uv = meshViews.uvs;
+      const bary = meshViews.barycentrics;
+      for (let i = 0; i < vertexCount; i++) {
+        const di = i * interleavedStrideF32;
+        const pi = i * 3;
+        const ui = i * 2;
+        dst[di + 0] = pos[pi + 0];
+        dst[di + 1] = pos[pi + 1];
+        dst[di + 2] = pos[pi + 2];
+        dst[di + 3] = nrm[pi + 0];
+        dst[di + 4] = nrm[pi + 1];
+        dst[di + 5] = nrm[pi + 2];
+        dst[di + 6] = uv[ui + 0];
+        dst[di + 7] = uv[ui + 1];
+        dst[di + 8] = bary[pi + 0];
+        dst[di + 9] = bary[pi + 1];
+        dst[di + 10] = bary[pi + 2];
+      }
+    }
+    staging.unmap();
+
+    const vertexBuffer = this.device.createBuffer({
+      size: interleavedBytes,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    {
+      const enc = this.device.createCommandEncoder();
+      enc.copyBufferToBuffer(staging, 0, vertexBuffer, 0, interleavedBytes);
+      this.device.queue.submit([enc.finish()]);
+    }
+    staging.destroy();
+
+    const indexBuffer = this.device.createBuffer({
+      size: meshViews.indices.byteLength,
+      usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(indexBuffer, 0, meshViews.indices);
+
+    this.meshes.set(id, {
+      vertexBuffer,
+      indexBuffer,
+      indexCount: meshViews.indexCount,
+      transform,
+      bindGroup,
+    });
+
     this.updateModelMatrix(id);
   }
   
@@ -481,51 +613,57 @@ export class WebGPURenderer {
     ]);
   }
 
-  private vec3Normalize(v: [number, number, number]): [number, number, number] {
-    const len = Math.hypot(v[0], v[1], v[2]);
-    if (len > 1e-8) return [v[0] / len, v[1] / len, v[2] / len];
-    return [0, 0, 0];
-  }
+  // Note: we intentionally use the `*Into` variants below in the render loop
+  // to avoid allocating new Float32Arrays every frame.
 
-  private vec3Cross(a: [number, number, number], b: [number, number, number]): [number, number, number] {
-    return [
-      a[1] * b[2] - a[2] * b[1],
-      a[2] * b[0] - a[0] * b[2],
-      a[0] * b[1] - a[1] * b[0],
-    ];
-  }
-
-  private vec3Dot(a: [number, number, number], b: [number, number, number]): number {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  }
-
-  private mat4LookAt(eye: [number, number, number], target: [number, number, number], up: [number, number, number]): Float32Array {
-    // Right-handed look-at for column-vector convention (WGSL-friendly).
-    const f = this.vec3Normalize([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
-    const s = this.vec3Normalize(this.vec3Cross(f, up));
-    const u = this.vec3Cross(s, f);
-
-    return new Float32Array([
-      s[0], u[0], -f[0], 0,
-      s[1], u[1], -f[1], 0,
-      s[2], u[2], -f[2], 0,
-      -this.vec3Dot(s, eye), -this.vec3Dot(u, eye), this.vec3Dot(f, eye), 1,
-    ]);
-  }
-
-  private mat4PerspectiveWebGPU(fovY: number, aspect: number, near: number, far: number): Float32Array {
-    // Right-handed, NDC Z in [0, 1], WGSL-friendly (column-vector).
-    // Ensures clip.w = -view.z.
+  private mat4PerspectiveWebGPUInto(out: Float32Array, fovY: number, aspect: number, near: number, far: number): void {
     const f = 1.0 / Math.tan(fovY / 2);
     const range = near - far;
     const m22 = far / range;
     const m32 = (far * near) / range;
-    return new Float32Array([
-      f / aspect, 0, 0, 0,
-      0, f, 0, 0,
-      0, 0, m22, -1,
-      0, 0, m32, 0,
-    ]);
+    out[0] = f / aspect; out[1] = 0; out[2] = 0; out[3] = 0;
+    out[4] = 0; out[5] = f; out[6] = 0; out[7] = 0;
+    out[8] = 0; out[9] = 0; out[10] = m22; out[11] = -1;
+    out[12] = 0; out[13] = 0; out[14] = m32; out[15] = 0;
+  }
+
+  private mat4LookAtInto(
+    out: Float32Array,
+    eye: [number, number, number],
+    target: [number, number, number],
+    up: [number, number, number],
+  ): void {
+    // Compute forward f = normalize(target - eye)
+    let fx = target[0] - eye[0];
+    let fy = target[1] - eye[1];
+    let fz = target[2] - eye[2];
+    let fl = Math.hypot(fx, fy, fz);
+    if (fl > 1e-8) { fx /= fl; fy /= fl; fz /= fl; } else { fx = 0; fy = 0; fz = -1; }
+
+    // s = normalize(cross(f, up))
+    let sx = fy * up[2] - fz * up[1];
+    let sy = fz * up[0] - fx * up[2];
+    let sz = fx * up[1] - fy * up[0];
+    let sl = Math.hypot(sx, sy, sz);
+    if (sl > 1e-8) { sx /= sl; sy /= sl; sz /= sl; } else { sx = 1; sy = 0; sz = 0; }
+
+    // u = cross(s, f)
+    const ux = sy * fz - sz * fy;
+    const uy = sz * fx - sx * fz;
+    const uz = sx * fy - sy * fx;
+
+    // Column-major:
+    // [ s.x  u.x  -f.x  0
+    //   s.y  u.y  -f.y  0
+    //   s.z  u.z  -f.z  0
+    //   -dot(s,eye) -dot(u,eye) dot(f,eye) 1 ]
+    out[0] = sx; out[1] = ux; out[2] = -fx; out[3] = 0;
+    out[4] = sy; out[5] = uy; out[6] = -fy; out[7] = 0;
+    out[8] = sz; out[9] = uz; out[10] = -fz; out[11] = 0;
+    out[12] = -(sx * eye[0] + sy * eye[1] + sz * eye[2]);
+    out[13] = -(ux * eye[0] + uy * eye[1] + uz * eye[2]);
+    out[14] = (fx * eye[0] + fy * eye[1] + fz * eye[2]);
+    out[15] = 1;
   }
   
   
@@ -536,9 +674,6 @@ export class WebGPURenderer {
     const mesh = this.meshes.get(id);
     if (mesh) {
       mesh.vertexBuffer.destroy();
-      mesh.normalBuffer.destroy();
-      mesh.uvBuffer.destroy();
-      mesh.barycentricBuffer.destroy();
       mesh.indexBuffer.destroy();
       this.meshes.delete(id);
     }
@@ -607,11 +742,6 @@ export class WebGPURenderer {
     // Update uniform buffer with camera matrices
     this.updateUniforms();
     
-    // Ensure model matrices are up to date
-    for (const [id] of this.meshes) {
-      this.updateModelMatrix(id);
-    }
-    
     // Safety check: ensure we have meshes to render
     if (this.meshes.size === 0) {
       return;
@@ -637,38 +767,19 @@ export class WebGPURenderer {
     
     // Render all meshes
     for (const [id, mesh] of this.meshes) {
-      const modelBuffer = this.modelUniformBuffers.get(id);
-      if (!modelBuffer) {
-        console.warn(`[WebGPURenderer] No model buffer for mesh "${id}"`);
-        continue;
-      }
-      
       // Safety check: ensure mesh has valid index count
       if (mesh.indexCount === 0) {
         console.warn(`[WebGPURenderer] Mesh "${id}" has zero indices, skipping`);
         continue;
       }
-      
-      // Create bind group with both view/proj and model matrices
-      const bindGroup = this.device.createBindGroup({
-        layout: this.renderPipeline.getBindGroupLayout(0),
-        entries: [
-          {
-            binding: 0,
-            resource: { buffer: this.uniformBuffer }
-          },
-          {
-            binding: 1,
-            resource: { buffer: modelBuffer }
-          }
-        ]
-      });
-      
-      pass.setBindGroup(0, bindGroup);
+
+      if (!mesh.bindGroup) {
+        console.warn(`[WebGPURenderer] No bind group for mesh "${id}" (pipeline changed?)`);
+        continue;
+      }
+
+      pass.setBindGroup(0, mesh.bindGroup);
       pass.setVertexBuffer(0, mesh.vertexBuffer);
-      pass.setVertexBuffer(1, mesh.normalBuffer);
-      pass.setVertexBuffer(2, mesh.uvBuffer);
-      pass.setVertexBuffer(3, mesh.barycentricBuffer);
       pass.setIndexBuffer(mesh.indexBuffer, 'uint32');
       pass.drawIndexed(mesh.indexCount);
     }
@@ -697,7 +808,8 @@ export class WebGPURenderer {
     const far = 100.0;
 
     // Column-major matrices matching WGSL (no transpose).
-    const projMatrix = this.mat4PerspectiveWebGPU(fov, aspect, near, far);
+    const projMatrix = this.projMatrixScratch;
+    this.mat4PerspectiveWebGPUInto(projMatrix, fov, aspect, near, far);
     // Camera orientation: yaw/pitch from UI (rotationY/yaw, rotationX/pitch)
     // At (0,0) the camera looks down -Z.
     const yaw = this.camera.rotationY;
@@ -712,7 +824,8 @@ export class WebGPURenderer {
 
     const eye: [number, number, number] = [this.camera.x, this.camera.y, this.camera.z];
     const target: [number, number, number] = [eye[0] + fx, eye[1] + fy, eye[2] + fz];
-    const viewMatrix = this.mat4LookAt(eye, target, [0, 1, 0]);
+    const viewMatrix = this.viewMatrixScratch;
+    this.mat4LookAtInto(viewMatrix, eye, target, [0, 1, 0]);
     
     // Light direction from yaw/pitch (right-handed)
     const cy = Math.cos(this.light.yaw);
@@ -730,27 +843,41 @@ export class WebGPURenderer {
       lx = 0; ly = 1; lz = 0;
     }
 
-    // Upload to GPU
-    const uniformData = new Float32Array(48); // 2 mat4s + time + lightDir + lightColor + ambient
+    // Upload to GPU (no per-frame allocations).
+    const uniformData = this.uniformData;
     uniformData.set(viewMatrix, 0);
     uniformData.set(projMatrix, 16);
     const timeSec = (performance.now() - this.startTimeMs) * 0.001;
-    uniformData.set([timeSec, 0, 0, 0], 32);
-    uniformData.set([lx, ly, lz, 0], 36);
-    uniformData.set([this.light.color[0], this.light.color[1], this.light.color[2], 1], 40);
-    uniformData.set([this.light.ambient, 0, 0, 0], 44);
+    uniformData[32] = timeSec; uniformData[33] = 0; uniformData[34] = 0; uniformData[35] = 0;
+    uniformData[36] = lx; uniformData[37] = ly; uniformData[38] = lz; uniformData[39] = 0;
+    uniformData[40] = this.light.color[0]; uniformData[41] = this.light.color[1]; uniformData[42] = this.light.color[2]; uniformData[43] = 1;
+    uniformData[44] = this.light.ambient; uniformData[45] = 0; uniformData[46] = 0; uniformData[47] = 0;
     
     this.device.queue.writeBuffer(this.uniformBuffer, 0, uniformData);
+  }
+
+  private rebuildMeshBindGroups(): void {
+    if (!this.device || !this.renderPipeline || !this.uniformBuffer) return;
+
+    for (const [id, mesh] of this.meshes) {
+      const modelBuffer = this.modelUniformBuffers.get(id);
+      if (!modelBuffer) continue;
+      mesh.bindGroup = this.device.createBindGroup({
+        layout: this.renderPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.uniformBuffer } },
+          { binding: 1, resource: { buffer: modelBuffer } },
+        ],
+      });
+    }
   }
 }
 
 interface MeshResources {
   vertexBuffer: GPUBuffer;
-  normalBuffer: GPUBuffer;
-  uvBuffer: GPUBuffer;
-  barycentricBuffer: GPUBuffer;
   indexBuffer: GPUBuffer;
   indexCount: number;
   transform: { x: number; y: number; z: number; scale: number; rotationX: number; rotationY: number };
+  bindGroup?: GPUBindGroup;
 }
 
